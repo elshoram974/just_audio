@@ -4672,7 +4672,9 @@ class StreamAudioCache {
   static Future<List<StreamAudioCacheEntry>> entries() async {
     if (!_isSupported) return const [];
     final entries =
-        await _channel.invokeListMethod<Map>('streamCacheEntries') ?? const [];
+        await _channel.invokeListMethod<Map<Object?, Object?>>(
+            'streamCacheEntries') ??
+        const [];
     return [
       for (final entry in entries)
         StreamAudioCacheEntry(
