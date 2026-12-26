@@ -31,7 +31,8 @@ jobs:
         working-directory: just_audio/example
 
   ios:
-    runs-on: macos-latest
+    # arm64 macOS runners are often not to be had for a fork.
+    runs-on: macos-15-intel
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
