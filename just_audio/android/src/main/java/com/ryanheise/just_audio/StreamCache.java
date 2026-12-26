@@ -69,7 +69,10 @@ final class StreamCache {
         Context app = context.getApplicationContext();
         evictor = new EpisodeLruEvictor(maxBytes);
         cache = new SimpleCache(
-                new File(app.getCacheDir(), DIRECTORY),
+                // Not the cache directory: Android empties that when space runs
+                // low, and what was heard is meant to play again offline.
+                // Nothing here belongs in a backup either.
+                new File(app.getNoBackupFilesDir(), DIRECTORY),
                 evictor,
                 new StandaloneDatabaseProvider(app));
     }

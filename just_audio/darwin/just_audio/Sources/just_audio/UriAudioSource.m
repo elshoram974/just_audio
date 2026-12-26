@@ -76,6 +76,7 @@
             asset = [AVURLAsset URLAssetWithURL:[NSURL URLWithString:uri] options:assetOptions];
         }
         item = [[IndexedPlayerItem alloc] initWithAsset:asset];
+        [[StreamCache shared] followItem:item ofAsset:asset];
     }
     if (@available(macOS 10.13, iOS 11.0, *)) {
         // This does the best at reducing distortion on voice with speeds below 1.0

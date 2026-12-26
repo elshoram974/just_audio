@@ -16,6 +16,15 @@ static const int64_t kDeliveryIntervalNs = 10 * NSEC_PER_MSEC;
 static const NSTimeInterval kStoredProbeTimeout = 3;
 static const NSInteger kMaxRetries = 4;
 static const NSTimeInterval kResponseTimeTolerance = 5;
+// AVPlayer asks for the whole file at once and takes it as fast as it comes, so
+// a surah left after a minute would still be fetched to its end. The network is
+// read a piece at a time, and not while this much is already loaded ahead.
+static const NSTimeInterval kReadAheadLimit = 180;
+static const long long kFetchPiece = 1024 * 1024;
+// Fetched without looking at what is loaded: after a seek the player reports
+// its old place until the new one has data, and must never wait for itself.
+static const long long kFreeBytes = 2 * 1024 * 1024;
+static const int64_t kReadAheadPollNs = NSEC_PER_SEC;
 static char kLoaderKey;
 
 #pragma mark - Entry
@@ -64,7 +73,7 @@ static char kLoaderKey;
     _writable = YES;
     _rangesSupported = YES;
     NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:[self metaPath]];
-    // Caches can be purged by the OS file by file, so metadata alone proves nothing.
+    // The data file can be missing after a crash, so metadata alone proves nothing.
     if (meta && [[NSFileManager defaultManager] fileExistsAtPath:[self dataPath]]) {
         _total = [meta[@"total"] longLongValue];
         _validator = meta[@"validator"];
@@ -220,12 +229,16 @@ static char kLoaderKey;
 @interface StreamCacheOp : NSObject
 @property(nonatomic, strong) AVAssetResourceLoadingRequest *request;
 @property(nonatomic, strong) StreamCacheEntry *entry;
+/// What is being loaded, to see how far ahead of the listener it is.
+@property(nonatomic, weak) AVPlayerItem *item;
 @property(nonatomic, strong) NSURLSessionDataTask *task;
 @property(nonatomic) BOOL probing;
 @property(nonatomic) BOOL finished;
 @property(nonatomic) long long offset;
 @property(nonatomic) long long end;
 @property(nonatomic) long long taskStartOffset;
+/// Where this request began, for [kFreeBytes].
+@property(nonatomic) long long startOffset;
 /// Bytes at the head of the response before op.offset, from a server that
 /// ignored the requested range.
 @property(nonatomic) long long skip;
@@ -244,10 +257,13 @@ static char kLoaderKey;
 /// Owned by its asset, so the stream counts as in use exactly as long as the player holds it.
 @interface StreamCacheLoader : NSObject <AVAssetResourceLoaderDelegate>
 @property(nonatomic, strong) StreamCacheEntry *entry;
+/// Weak: the item owns the asset, which owns this. Atomic: set on the main
+/// thread, read on the cache's queue.
+@property(atomic, weak) AVPlayerItem *item;
 @end
 
 @interface StreamCache () <NSURLSessionDataDelegate>
-- (void)startRequest:(AVAssetResourceLoadingRequest *)request entry:(StreamCacheEntry *)entry;
+- (void)startRequest:(AVAssetResourceLoadingRequest *)request entry:(StreamCacheEntry *)entry item:(AVPlayerItem *)item;
 - (void)cancelRequest:(AVAssetResourceLoadingRequest *)request;
 - (void)releaseEntry:(StreamCacheEntry *)entry;
 @end
@@ -255,7 +271,7 @@ static char kLoaderKey;
 @implementation StreamCacheLoader
 
 - (BOOL)resourceLoader:(AVAssetResourceLoader *)loader shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)request {
-    [[StreamCache shared] startRequest:request entry:_entry];
+    [[StreamCache shared] startRequest:request entry:_entry item:self.item];
     return YES;
 }
 
@@ -293,8 +309,10 @@ static char kLoaderKey;
     self = [super init];
     NSAssert(self, @"super init cannot be nil");
     _queue = dispatch_queue_create("com.ryanheise.just_audio.stream_cache", DISPATCH_QUEUE_SERIAL);
-    NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
-    _root = [caches stringByAppendingPathComponent:@"stream_audio_cache"];
+    // Not Caches: iOS empties that when space runs low, and what was heard is
+    // meant to play again offline.
+    NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    _root = [support stringByAppendingPathComponent:@"stream_audio_cache"];
     _entries = [NSMutableDictionary dictionary];
     _ops = [NSMutableArray array];
     _uncacheable = [NSMutableSet set];
@@ -312,8 +330,16 @@ static char kLoaderKey;
 - (void)configureWithMaxBytes:(long long)maxBytes {
     dispatch_async(_queue, ^{
         self->_maxBytes = maxBytes;
+        [self keepOutOfBackup];
         [self evict];
     });
+}
+
+/// What can be downloaded again must not be backed up (the iOS data
+/// storage guidelines). Marking the directory covers what is in it.
+- (void)keepOutOfBackup {
+    [[NSFileManager defaultManager] createDirectoryAtPath:_root withIntermediateDirectories:YES attributes:nil error:nil];
+    [[NSURL fileURLWithPath:_root isDirectory:YES] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
 }
 
 - (NSString *)directoryForURL:(NSString *)url {
@@ -331,6 +357,11 @@ static char kLoaderKey;
 static BOOL AllowsCleartextFetch(void) {
     NSDictionary *ats = NSBundle.mainBundle.infoDictionary[@"NSAppTransportSecurity"];
     return [ats[@"NSAllowsArbitraryLoads"] boolValue];
+}
+
+- (void)followItem:(AVPlayerItem *)item ofAsset:(AVURLAsset *)asset {
+    StreamCacheLoader *loader = objc_getAssociatedObject(asset, &kLoaderKey);
+    loader.item = item;
 }
 
 - (AVURLAsset *)assetForURI:(NSString *)uri options:(NSDictionary *)options {
@@ -403,10 +434,11 @@ static BOOL AllowsCleartextFetch(void) {
 
 #pragma mark Requests (on _queue)
 
-- (void)startRequest:(AVAssetResourceLoadingRequest *)request entry:(StreamCacheEntry *)entry {
+- (void)startRequest:(AVAssetResourceLoadingRequest *)request entry:(StreamCacheEntry *)entry item:(AVPlayerItem *)item {
     StreamCacheOp *op = [[StreamCacheOp alloc] init];
     op.request = request;
     op.entry = entry;
+    op.item = item;
     [_ops addObject:op];
     if (request.contentInformationRequest && !entry.validated) {
         [self startProbe:op];
@@ -443,6 +475,7 @@ static BOOL AllowsCleartextFetch(void) {
         return;
     }
     op.offset = data.currentOffset;
+    op.startOffset = op.offset;
     op.end = data.requestsAllDataToEndOfResource ? LLONG_MAX : data.requestedOffset + data.requestedLength;
     // Without a known length, the end of the response is the end of the stream.
     if (0 < total) op.end = MIN(op.end, total);
@@ -466,7 +499,7 @@ static BOOL AllowsCleartextFetch(void) {
     if (0 < run) {
         NSData *data = [entry readFrom:op.offset length:(NSUInteger)MIN(run, (long long)kDeliveryChunk)];
         if (data.length == 0) {
-            // The OS purged the file under us: forget the claim and fetch instead.
+            // The file is gone from under us: forget the claim and fetch instead.
             // The stream's identity is still valid, so the player's view of it holds.
             [entry forgetBytes];
         } else {
@@ -476,7 +509,54 @@ static BOOL AllowsCleartextFetch(void) {
             return;
         }
     }
+    if (kFreeBytes <= op.offset - op.startOffset) {
+        [self fetchWhenNear:op];
+    } else {
+        [self fetch:op];
+    }
+}
+
+/// How many seconds are loaded past where [item] is playing. On the main thread.
+static NSTimeInterval LoadedAhead(AVPlayerItem *item) {
+    CMTime now = item.currentTime;
+    if (!CMTIME_IS_NUMERIC(now)) return 0;
+    for (NSValue *value in item.loadedTimeRanges) {
+        CMTimeRange range = value.CMTimeRangeValue;
+        if (CMTimeRangeContainsTime(range, now)) {
+            NSTimeInterval ahead = CMTimeGetSeconds(CMTimeSubtract(CMTimeRangeGetEnd(range), now));
+            return isfinite(ahead) ? ahead : 0;
+        }
+    }
+    return 0;
+}
+
+/// Fetches once less than [kReadAheadLimit] is loaded ahead of the listener.
+/// No connection is held open meanwhile, however long a pause lasts.
+- (void)fetchWhenNear:(StreamCacheOp *)op {
+    if (op.finished) return;
+    if (op.request.isCancelled) {
+        [self abandon:op];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AVPlayerItem *item = op.item;
+        BOOL near = !item || LoadedAhead(item) < kReadAheadLimit;
+        dispatch_async(self->_queue, ^{
+            if (op.finished) return;
+            if (near) {
+                [self fetch:op];
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kReadAheadPollNs), self->_queue, ^{ [self fetchWhenNear:op]; });
+        });
+    });
+}
+
+- (void)fetch:(StreamCacheOp *)op {
+    StreamCacheEntry *entry = op.entry;
     long long holeEnd = [entry holeEndFrom:op.offset limit:op.end];
+    // Without a known length or ranges, a piece could not be told from the end.
+    if (op.end != LLONG_MAX && entry.rangesSupported) holeEnd = MIN(holeEnd, op.offset + kFetchPiece);
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:entry.finalURL ?: [NSURL URLWithString:entry.url]];
     NSString *range = holeEnd == LLONG_MAX ? [NSString stringWithFormat:@"bytes=%lld-", op.offset]
                                            : [NSString stringWithFormat:@"bytes=%lld-%lld", op.offset, holeEnd - 1];
