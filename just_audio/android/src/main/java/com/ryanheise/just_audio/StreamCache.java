@@ -69,8 +69,8 @@ final class StreamCache {
      */
     private static final Set<String> uncacheable = ConcurrentHashMap.newKeySet();
 
-    @Nullable private static SimpleCache cache;
-    @Nullable private static EpisodeLruEvictor evictor;
+    @Nullable private static volatile SimpleCache cache;
+    @Nullable private static volatile EpisodeLruEvictor evictor;
     /** Nothing more is stored while the volume has less than this free. */
     private static volatile long minFreeBytes;
     /** The URLs that are stored start with one of these; empty for all. */
@@ -103,8 +103,13 @@ final class StreamCache {
                 new StandaloneDatabaseProvider(app));
     }
 
-    /** Returns [upstream] unchanged until [configure] has been called. */
-    static synchronized DataSource.Factory wrap(HttpDataSource.Factory upstream, String userAgent, @Nullable Map<String, String> headers) {
+    /**
+     * Returns [upstream] unchanged until [configure] has been called.
+     *
+     * Called on the main thread, so it takes no lock: the background tasks hold
+     * the class's lock while they wait for a cache of many pieces to open.
+     */
+    static DataSource.Factory wrap(HttpDataSource.Factory upstream, String userAgent, @Nullable Map<String, String> headers) {
         final SimpleCache c = cache;
         final EpisodeLruEvictor e = evictor;
         if (c == null || e == null) return upstream;
