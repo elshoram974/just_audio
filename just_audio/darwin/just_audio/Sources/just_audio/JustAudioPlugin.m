@@ -54,8 +54,16 @@
         result(@{});
     } else if ([@"streamCacheConfigure" isEqualToString:call.method]) {
         NSDictionary *request = (NSDictionary *)call.arguments;
-        [[StreamCache shared] configureWithMaxBytes:[request[@"maxBytes"] longLongValue]];
+        [[StreamCache shared] configureWithMaxBytes:[request[@"maxBytes"] longLongValue]
+                                       minFreeBytes:[request[@"minFreeBytes"] longLongValue]
+                                               only:request[@"only"]];
         result(nil);
+    } else if ([@"streamCacheEntries" isEqualToString:call.method]) {
+        [[StreamCache shared] entriesWithCompletion:^(NSArray<NSDictionary *> *entries) {
+            dispatch_async(dispatch_get_main_queue(), ^{ result(entries); });
+        }];
+    } else if ([@"streamCacheFreeBytes" isEqualToString:call.method]) {
+        result(@([StreamCache freeBytes]));
     } else if ([@"streamCacheSize" isEqualToString:call.method]) {
         [[StreamCache shared] sizeWithCompletion:^(long long size) {
             dispatch_async(dispatch_get_main_queue(), ^{ result(@(size)); });

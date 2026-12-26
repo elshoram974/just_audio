@@ -4615,6 +4615,28 @@ HttpClient _createHttpClient({String? userAgent}) {
   return client;
 }
 
+/// What [StreamAudioCache] holds of one URL.
+class StreamAudioCacheEntry {
+  const StreamAudioCacheEntry({
+    required this.url,
+    required this.bytes,
+    required this.complete,
+    required this.lastUsed,
+  });
+
+  /// The address it was streamed from.
+  final String url;
+
+  /// The bytes stored.
+  final int bytes;
+
+  /// Whether that is the whole file.
+  final bool complete;
+
+  /// When it was last played from or stored to.
+  final DateTime lastUsed;
+}
+
 /// Disk cache for streamed progressive audio, on Android and iOS.
 ///
 /// Unlike [LockCachingAudioSource] this stores only what the player reads, so
@@ -4627,11 +4649,48 @@ class StreamAudioCache {
 
   static bool get _isSupported => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
 
-  /// Turns the cache on and limits it to [maxBytes].
-  static Future<void> configure({required int maxBytes}) async {
+  /// Turns the cache on and limits it to [maxBytes]; calling it again changes
+  /// the limits, and a lower one holds at once.
+  ///
+  /// Nothing more is stored while the phone has less than [minFreeBytes] free:
+  /// what is stored stays, and the rest only plays. With [only], just the URLs
+  /// that start with one of them are stored.
+  static Future<void> configure({
+    required int maxBytes,
+    int minFreeBytes = 0,
+    List<String> only = const [],
+  }) async {
     if (!_isSupported) return;
-    await _channel.invokeMethod<void>(
-        'streamCacheConfigure', {'maxBytes': maxBytes});
+    await _channel.invokeMethod<void>('streamCacheConfigure', {
+      'maxBytes': maxBytes,
+      'minFreeBytes': minFreeBytes,
+      'only': only,
+    });
+  }
+
+  /// What is stored, one entry for each URL.
+  static Future<List<StreamAudioCacheEntry>> entries() async {
+    if (!_isSupported) return const [];
+    final entries =
+        await _channel.invokeListMethod<Map>('streamCacheEntries') ?? const [];
+    return [
+      for (final entry in entries)
+        StreamAudioCacheEntry(
+          url: entry['url'] as String,
+          bytes: entry['bytes'] as int,
+          complete: entry['complete'] as bool,
+          lastUsed:
+              DateTime.fromMillisecondsSinceEpoch(entry['lastUsed'] as int),
+        ),
+    ];
+  }
+
+  /// The bytes free on the phone where the cache is kept, or null when that is
+  /// not known.
+  static Future<int?> freeBytes() async {
+    if (!_isSupported) return null;
+    final free = await _channel.invokeMethod<int>('streamCacheFreeBytes');
+    return free == null || free < 0 ? null : free;
   }
 
   /// The bytes currently stored.

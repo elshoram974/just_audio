@@ -9,7 +9,9 @@
 @interface StreamCache : NSObject
 
 + (instancetype)shared;
-- (void)configureWithMaxBytes:(long long)maxBytes;
+- (void)configureWithMaxBytes:(long long)maxBytes minFreeBytes:(long long)minFreeBytes only:(NSArray<NSString *> *)only;
+
++ (long long)freeBytes;
 
 /// An asset that loads through the cache, or nil when [uri] should bypass it.
 - (AVURLAsset *)assetForURI:(NSString *)uri options:(NSDictionary *)options;
@@ -19,6 +21,7 @@
 - (void)followItem:(AVPlayerItem *)item ofAsset:(AVURLAsset *)asset;
 
 - (void)sizeWithCompletion:(void (^)(long long))completion;
+- (void)entriesWithCompletion:(void (^)(NSArray<NSDictionary *> *))completion;
 - (void)urlsWithCompletion:(void (^)(NSArray<NSString *> *))completion;
 - (void)clearKeeping:(NSArray<NSString *> *)keep includeInUse:(BOOL)includeInUse completion:(void (^)(void))completion;
 - (void)removeURL:(NSString *)url completion:(void (^)(void))completion;

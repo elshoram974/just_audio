@@ -6,15 +6,18 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.media3.common.C;
 import androidx.media3.database.StandaloneDatabaseProvider;
+import androidx.media3.datasource.DataSink;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.cache.Cache;
+import androidx.media3.datasource.cache.CacheDataSink;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.CacheEvictor;
 import androidx.media3.datasource.cache.CacheSpan;
+import androidx.media3.datasource.cache.ContentMetadata;
 import androidx.media3.datasource.cache.ContentMetadataMutations;
 import androidx.media3.datasource.cache.SimpleCache;
 import java.io.File;
@@ -47,6 +50,8 @@ final class StreamCache {
     private static final String VALIDATOR_KEY = "just_audio.validator";
     private static final int PROBE_TIMEOUT_MS = 3000;
     private static final long RESPONSE_TIME_TOLERANCE_MS = 5000;
+    /** How often, in bytes written, the free space is looked at again. */
+    private static final long SPACE_CHECK_BYTES = 1024 * 1024;
 
     /**
      * Streams whose identity changed between requests within one run. Their
@@ -57,16 +62,28 @@ final class StreamCache {
 
     @Nullable private static SimpleCache cache;
     @Nullable private static EpisodeLruEvictor evictor;
+    /** Nothing more is stored while the volume has less than this free. */
+    private static volatile long minFreeBytes;
+    /** The URLs that are stored start with one of these; empty for all. */
+    private static volatile List<String> prefixes = Collections.emptyList();
+    @Nullable private static volatile File volume;
 
     private StreamCache() {}
 
     /** The first call fixes the cache: SimpleCache allows one instance per directory per process. */
-    static synchronized void configure(Context context, long maxBytes) {
+    static synchronized void configure(Context context, long maxBytes, long minFree, @Nullable List<String> only) {
+        minFreeBytes = minFree;
+        prefixes = only == null ? Collections.emptyList() : new ArrayList<>(only);
+        Context app = context.getApplicationContext();
+        volume = app.getNoBackupFilesDir();
         if (cache != null) {
             evictor.setMaxBytes(maxBytes);
+            // A lower limit holds at once, not from the next byte stored.
+            synchronized (cache) {
+                evictor.trim(cache);
+            }
             return;
         }
-        Context app = context.getApplicationContext();
         evictor = new EpisodeLruEvictor(maxBytes);
         cache = new SimpleCache(
                 // Not the cache directory: Android empties that when space runs
@@ -88,6 +105,7 @@ final class StreamCache {
         final CacheDataSource.Factory cached = new CacheDataSource.Factory()
                 .setCache(c)
                 .setUpstreamDataSourceFactory(() -> new ValidatingDataSource(network.createDataSource(), c))
+                .setCacheWriteDataSinkFactory(() -> new SpaceGuardDataSink(new CacheDataSink(c, CacheDataSink.DEFAULT_FRAGMENT_SIZE)))
                 // A broken cache must degrade to streaming, not to a playback failure.
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
         // The player already holds what it read: the check must not delay a
@@ -104,6 +122,92 @@ final class StreamCache {
 
     static synchronized long size() {
         return cache == null ? 0 : cache.getCacheSpace();
+    }
+
+    /** The bytes free for the app where the cache is kept. */
+    static long freeBytes(Context context) {
+        return context.getApplicationContext().getNoBackupFilesDir().getUsableSpace();
+    }
+
+    /** What is stored: for each URL its bytes, whether that is all of it, and when it was last used. */
+    static synchronized List<Map<String, Object>> entries() {
+        List<Map<String, Object>> entries = new ArrayList<>();
+        if (cache == null) return entries;
+        for (String key : new ArrayList<>(cache.getKeys())) {
+            long bytes = 0;
+            long lastUsed = 0;
+            for (CacheSpan span : cache.getCachedSpans(key)) {
+                bytes += span.length;
+                lastUsed = Math.max(lastUsed, span.lastTouchTimestamp);
+            }
+            if (bytes == 0) continue;
+            long total = ContentMetadata.getContentLength(cache.getContentMetadata(key));
+            Map<String, Object> entry = new HashMap<>();
+            entry.put("url", key);
+            entry.put("bytes", bytes);
+            entry.put("complete", total != C.LENGTH_UNSET && cache.isCached(key, 0, total));
+            entry.put("lastUsed", lastUsed);
+            entries.add(entry);
+        }
+        return entries;
+    }
+
+    private static boolean isKept(String url) {
+        List<String> only = prefixes;
+        if (only.isEmpty()) return true;
+        for (String prefix : only) {
+            if (url.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasRoom() {
+        long min = minFreeBytes;
+        File where = volume;
+        return min <= 0 || where == null || min < where.getUsableSpace();
+    }
+
+    /**
+     * Stops storing while the volume is nearly full, so the cache never takes
+     * the last of a phone's space. What is already stored stays, and the stream
+     * plays on from the network.
+     */
+    private static final class SpaceGuardDataSink implements DataSink {
+        private final DataSink sink;
+        private boolean storing;
+        private long unchecked;
+
+        SpaceGuardDataSink(DataSink sink) {
+            this.sink = sink;
+        }
+
+        @Override
+        public void open(@NonNull DataSpec spec) throws IOException {
+            unchecked = 0;
+            storing = hasRoom();
+            if (storing) sink.open(spec);
+        }
+
+        @Override
+        public void write(@NonNull byte[] buffer, int offset, int length) throws IOException {
+            if (!storing) return;
+            unchecked += length;
+            if (SPACE_CHECK_BYTES <= unchecked) {
+                unchecked = 0;
+                if (!hasRoom()) {
+                    close();
+                    return;
+                }
+            }
+            sink.write(buffer, offset, length);
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (!storing) return;
+            storing = false;
+            sink.close();
+        }
     }
 
     static synchronized List<String> urls() {
@@ -193,8 +297,9 @@ final class StreamCache {
         @Override
         public long open(@NonNull DataSpec spec) throws IOException {
             String key = keyOf(spec);
-            if (!uncacheable.contains(key) && probed.compareAndSet(false, true)) probe(spec, key);
-            current = uncacheable.contains(key) ? direct : cached;
+            boolean kept = isKept(key);
+            if (kept && !uncacheable.contains(key) && probed.compareAndSet(false, true)) probe(spec, key);
+            current = !kept || uncacheable.contains(key) ? direct : cached;
             openKey = key;
             evictor.acquire(key);
             openSpec = spec;
@@ -525,6 +630,11 @@ final class StreamCache {
 
         void setMaxBytes(long maxBytes) {
             this.maxBytes = maxBytes;
+        }
+
+        /** Brings what is stored under the limit, sparing what is in use. */
+        void trim(Cache cache) {
+            evict(cache, "", 0);
         }
 
         void acquire(String key) {

@@ -24,6 +24,8 @@ static const long long kFetchPiece = 1024 * 1024;
 // Fetched without looking at what is loaded: after a seek the player reports
 // its old place until the new one has data, and must never wait for itself.
 static const long long kFreeBytes = 2 * 1024 * 1024;
+// How often, in bytes written, the free space is looked at again.
+static const long long kSpaceCheckInterval = 1024 * 1024;
 static const int64_t kReadAheadPollNs = NSEC_PER_SEC;
 static char kLoaderKey;
 
@@ -293,6 +295,11 @@ static char kLoaderKey;
     NSString *_root;
     long long _maxBytes;
     long long _bytesSinceEvict;
+    long long _minFreeBytes;
+    long long _bytesSinceSpaceCheck;
+    BOOL _spaceKnown;
+    BOOL _roomLeft;
+    NSArray<NSString *> *_prefixes;
     NSMutableDictionary<NSString *, StreamCacheEntry *> *_entries;
     NSMutableArray<StreamCacheOp *> *_ops;
     NSMutableSet<NSString *> *_uncacheable;
@@ -327,9 +334,12 @@ static char kLoaderKey;
     return self;
 }
 
-- (void)configureWithMaxBytes:(long long)maxBytes {
+- (void)configureWithMaxBytes:(long long)maxBytes minFreeBytes:(long long)minFreeBytes only:(NSArray<NSString *> *)only {
     dispatch_async(_queue, ^{
         self->_maxBytes = maxBytes;
+        self->_minFreeBytes = minFreeBytes;
+        self->_prefixes = [only copy] ?: @[];
+        self->_spaceKnown = NO;
         [self keepOutOfBackup];
         [self evict];
     });
@@ -340,6 +350,37 @@ static char kLoaderKey;
 - (void)keepOutOfBackup {
     [[NSFileManager defaultManager] createDirectoryAtPath:_root withIntermediateDirectories:YES attributes:nil error:nil];
     [[NSURL fileURLWithPath:_root isDirectory:YES] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+}
+
+/// The bytes the volume has for what matters to the person, -1 when unknown.
++ (long long)freeBytes {
+    NSURL *url = [NSURL fileURLWithPath:NSHomeDirectory() isDirectory:YES];
+    if (@available(iOS 11.0, macOS 10.13, *)) {
+        NSNumber *value = [url resourceValuesForKeys:@[ NSURLVolumeAvailableCapacityForImportantUsageKey ] error:nil][NSURLVolumeAvailableCapacityForImportantUsageKey];
+        if (value) return value.longLongValue;
+    }
+    return -1;
+}
+
+/// Whether there is room to store [incoming] more bytes without taking the
+/// last of the phone's space. On _queue.
+- (BOOL)hasRoomFor:(long long)incoming {
+    if (_minFreeBytes <= 0) return YES;
+    _bytesSinceSpaceCheck += incoming;
+    if (_spaceKnown && _bytesSinceSpaceCheck < kSpaceCheckInterval) return _roomLeft;
+    _bytesSinceSpaceCheck = 0;
+    _spaceKnown = YES;
+    long long free = [StreamCache freeBytes];
+    _roomLeft = free < 0 || _minFreeBytes < free;
+    return _roomLeft;
+}
+
+- (BOOL)isKept:(NSString *)url {
+    if (_prefixes.count == 0) return YES;
+    for (NSString *prefix in _prefixes) {
+        if ([url hasPrefix:prefix]) return YES;
+    }
+    return NO;
 }
 
 - (NSString *)directoryForURL:(NSString *)url {
@@ -366,12 +407,12 @@ static BOOL AllowsCleartextFetch(void) {
 
 - (AVURLAsset *)assetForURI:(NSString *)uri options:(NSDictionary *)options {
     __block long long maxBytes;
-    __block BOOL uncacheable;
+    __block BOOL skip;
     dispatch_sync(_queue, ^{
         maxBytes = self->_maxBytes;
-        uncacheable = [self->_uncacheable containsObject:uri];
+        skip = [self->_uncacheable containsObject:uri] || ![self isKept:uri];
     });
-    if (maxBytes <= 0 || uncacheable) return nil;
+    if (maxBytes <= 0 || skip) return nil;
     NSURLComponents *components = [NSURLComponents componentsWithString:uri];
     NSString *scheme = components.scheme.lowercaseString;
     BOOL cleartext = [scheme isEqualToString:@"http"];
@@ -843,6 +884,8 @@ static BOOL UsedFinalURL(NSURLSessionTask *task, StreamCacheEntry *entry) {
     StreamCacheEntry *entry = op.entry;
     BOOL current = op.generation == entry.generation;
     BOOL wasStoring = current && entry.writable && !entry.discarded;
+    // A full phone: what is stored stays, and the rest only plays.
+    if (wasStoring && ![self hasRoomFor:body.length]) wasStoring = NO;
     if (wasStoring) {
         if ([entry writeData:body at:op.offset]) {
             _bytesSinceEvict += body.length;
@@ -914,10 +957,12 @@ static BOOL UsedFinalURL(NSURLSessionTask *task, StreamCacheEntry *entry) {
         } else {
             for (NSArray<NSNumber *> *r in meta[@"ranges"]) bytes += r[1].longLongValue - r[0].longLongValue;
         }
+        long long total = live ? live.total : [meta[@"total"] longLongValue];
         [result addObject:@{
             @"directory" : directory,
             @"url" : url ?: @"",
             @"bytes" : @(bytes),
+            @"total" : @(total),
             @"lastAccess" : meta[@"lastAccess"] ?: @0,
             @"live" : @(live != nil),
         }];
@@ -951,6 +996,24 @@ static BOOL UsedFinalURL(NSURLSessionTask *task, StreamCacheEntry *entry) {
         long long total = 0;
         for (NSDictionary *e in [self storedEntries]) total += [e[@"bytes"] longLongValue];
         completion(total);
+    });
+}
+
+- (void)entriesWithCompletion:(void (^)(NSArray<NSDictionary *> *))completion {
+    dispatch_async(_queue, ^{
+        NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+        for (NSDictionary *e in [self storedEntries]) {
+            long long bytes = [e[@"bytes"] longLongValue];
+            long long total = [e[@"total"] longLongValue];
+            if ([e[@"url"] length] == 0 || bytes == 0) continue;
+            [entries addObject:@{
+                @"url" : e[@"url"],
+                @"bytes" : @(bytes),
+                @"complete" : @(0 < total && total <= bytes),
+                @"lastUsed" : @((long long)([e[@"lastAccess"] doubleValue] * 1000)),
+            }];
+        }
+        completion(entries);
     });
 }
 

@@ -74,10 +74,20 @@ public class MainMethodCallHandler implements MethodCallHandler {
         }
         case "streamCacheConfigure": {
             long maxBytes = ((Number) call.argument("maxBytes")).longValue();
-            StreamCache.configure(applicationContext, maxBytes);
-            result.success(null);
+            long minFreeBytes = ((Number) call.argument("minFreeBytes")).longValue();
+            List<String> only = call.argument("only");
+            runStreamCacheTask(result, () -> {
+                StreamCache.configure(applicationContext, maxBytes, minFreeBytes, only);
+                return null;
+            });
             break;
         }
+        case "streamCacheEntries":
+            runStreamCacheTask(result, StreamCache::entries);
+            break;
+        case "streamCacheFreeBytes":
+            runStreamCacheTask(result, () -> StreamCache.freeBytes(applicationContext));
+            break;
         case "streamCacheSize":
             runStreamCacheTask(result, StreamCache::size);
             break;
