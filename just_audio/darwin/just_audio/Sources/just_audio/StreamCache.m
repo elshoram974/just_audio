@@ -335,10 +335,14 @@ static char kLoaderKey;
 }
 
 - (void)configureWithMaxBytes:(long long)maxBytes minFreeBytes:(long long)minFreeBytes only:(NSArray<NSString *> *)only {
+    // Set here, under the lock that assetForURI reads them by, so that it
+    // never waits for _queue, which lists the whole store.
+    @synchronized (self) {
+        _maxBytes = maxBytes;
+        _prefixes = [only copy] ?: @[];
+    }
     dispatch_async(_queue, ^{
-        self->_maxBytes = maxBytes;
         self->_minFreeBytes = minFreeBytes;
-        self->_prefixes = [only copy] ?: @[];
         self->_spaceKnown = NO;
         [self keepOutOfBackup];
         [self evict];
@@ -406,12 +410,13 @@ static BOOL AllowsCleartextFetch(void) {
 }
 
 - (AVURLAsset *)assetForURI:(NSString *)uri options:(NSDictionary *)options {
-    __block long long maxBytes;
-    __block BOOL skip;
-    dispatch_sync(_queue, ^{
-        maxBytes = self->_maxBytes;
-        skip = [self->_uncacheable containsObject:uri] || ![self isKept:uri];
-    });
+    long long maxBytes;
+    BOOL skip;
+    // Called on the main thread: nothing here waits for _queue.
+    @synchronized (self) {
+        maxBytes = _maxBytes;
+        skip = [_uncacheable containsObject:uri] || ![self isKept:uri];
+    }
     if (maxBytes <= 0 || skip) return nil;
     NSURLComponents *components = [NSURLComponents componentsWithString:uri];
     NSString *scheme = components.scheme.lowercaseString;
@@ -423,9 +428,12 @@ static BOOL AllowsCleartextFetch(void) {
     NSURL *custom = components.URL;
     if (!custom) return nil;
 
-    __block StreamCacheEntry *entry;
-    dispatch_sync(_queue, ^{
-        entry = self->_entries[uri];
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:custom options:options];
+    StreamCacheLoader *loader = [[StreamCacheLoader alloc] init];
+    // Queued before the delegate is set: _queue is serial, so the loader has
+    // its entry before the first request reaches it.
+    dispatch_async(_queue, ^{
+        StreamCacheEntry *entry = self->_entries[uri];
         if (!entry) {
             entry = [[StreamCacheEntry alloc] initWithURL:uri directory:[self directoryForURL:uri]];
             self->_entries[uri] = entry;
@@ -436,10 +444,8 @@ static BOOL AllowsCleartextFetch(void) {
         entry.finalURL = nil;
         entry.writable = YES;
         entry.lastAccess = [NSDate date].timeIntervalSince1970;
+        loader.entry = entry;
     });
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:custom options:options];
-    StreamCacheLoader *loader = [[StreamCacheLoader alloc] init];
-    loader.entry = entry;
     [asset.resourceLoader setDelegate:loader queue:_queue];
     // AVAssetResourceLoader holds its delegate weakly.
     objc_setAssociatedObject(asset, &kLoaderKey, loader, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -468,7 +474,7 @@ static BOOL AllowsCleartextFetch(void) {
 /// The server gives no stable file to store: what is playing keeps streaming,
 /// and later loads hand AVPlayer the URL directly, as if this cache did not exist.
 - (void)stopCaching:(StreamCacheEntry *)entry {
-    [_uncacheable addObject:entry.url];
+    @synchronized (self) { [_uncacheable addObject:entry.url]; }
     [entry discard];
     [self detach:entry];
 }

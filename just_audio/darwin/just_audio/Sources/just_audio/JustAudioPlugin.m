@@ -63,7 +63,11 @@
             dispatch_async(dispatch_get_main_queue(), ^{ result(entries); });
         }];
     } else if ([@"streamCacheFreeBytes" isEqualToString:call.method]) {
-        result(@([StreamCache freeBytes]));
+        // Asking the volume can take a while: not on the main thread.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            long long free = [StreamCache freeBytes];
+            dispatch_async(dispatch_get_main_queue(), ^{ result(@(free)); });
+        });
     } else if ([@"streamCacheSize" isEqualToString:call.method]) {
         [[StreamCache shared] sizeWithCompletion:^(long long size) {
             dispatch_async(dispatch_get_main_queue(), ^{ result(@(size)); });
