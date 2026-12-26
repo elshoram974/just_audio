@@ -1011,7 +1011,7 @@ static BOOL UsedFinalURL(NSURLSessionTask *task, StreamCacheEntry *entry) {
             [entries addObject:@{
                 @"url" : e[@"url"],
                 @"bytes" : @(bytes),
-                @"complete" : @(0 < total && total <= bytes),
+                @"complete" : 0 < total && total <= bytes ? @YES : @NO,
                 @"lastUsed" : @((long long)([e[@"lastAccess"] doubleValue] * 1000)),
                 @"ranges" : e[@"ranges"],
                 @"length" : 0 < total ? @(total) : [NSNull null],
