@@ -4622,6 +4622,8 @@ class StreamAudioCacheEntry {
     required this.bytes,
     required this.complete,
     required this.lastUsed,
+    this.ranges = const [],
+    this.length,
   });
 
   /// The address it was streamed from.
@@ -4635,6 +4637,13 @@ class StreamAudioCacheEntry {
 
   /// When it was last played from or stored to.
   final DateTime lastUsed;
+
+  /// The parts of the file that are stored, as byte offsets, `end` not in it,
+  /// in order and apart from each other.
+  final List<({int start, int end})> ranges;
+
+  /// The length of the whole file in bytes, when the server told it.
+  final int? length;
 }
 
 /// Disk cache for streamed progressive audio, on Android and iOS.
@@ -4683,6 +4692,14 @@ class StreamAudioCache {
           complete: entry['complete'] as bool,
           lastUsed:
               DateTime.fromMillisecondsSinceEpoch(entry['lastUsed'] as int),
+          ranges: [
+            for (final range in (entry['ranges'] as List<Object?>?) ?? const [])
+              (
+                start: (range! as List<Object?>)[0]! as int,
+                end: (range as List<Object?>)[1]! as int,
+              ),
+          ],
+          length: entry['length'] as int?,
         ),
     ];
   }

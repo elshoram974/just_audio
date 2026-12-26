@@ -958,7 +958,9 @@ static BOOL UsedFinalURL(NSURLSessionTask *task, StreamCacheEntry *entry) {
             for (NSArray<NSNumber *> *r in meta[@"ranges"]) bytes += r[1].longLongValue - r[0].longLongValue;
         }
         long long total = live ? live.total : [meta[@"total"] longLongValue];
+        NSArray *ranges = live ? [live.ranges copy] : (meta[@"ranges"] ?: @[]);
         [result addObject:@{
+            @"ranges" : ranges,
             @"directory" : directory,
             @"url" : url ?: @"",
             @"bytes" : @(bytes),
@@ -1011,6 +1013,8 @@ static BOOL UsedFinalURL(NSURLSessionTask *task, StreamCacheEntry *entry) {
                 @"bytes" : @(bytes),
                 @"complete" : @(0 < total && total <= bytes),
                 @"lastUsed" : @((long long)([e[@"lastAccess"] doubleValue] * 1000)),
+                @"ranges" : e[@"ranges"],
+                @"length" : 0 < total ? @(total) : [NSNull null],
             }];
         }
         completion(entries);

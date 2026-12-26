@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
@@ -129,14 +130,26 @@ final class StreamCache {
         return context.getApplicationContext().getNoBackupFilesDir().getUsableSpace();
     }
 
-    /** What is stored: for each URL its bytes, whether that is all of it, and when it was last used. */
+    /**
+     * What is stored: for each URL its bytes, the parts of the file they are, the file's length
+     * when known, whether that is all of it, and when it was last used.
+     */
     static synchronized List<Map<String, Object>> entries() {
         List<Map<String, Object>> entries = new ArrayList<>();
         if (cache == null) return entries;
         for (String key : new ArrayList<>(cache.getKeys())) {
             long bytes = 0;
             long lastUsed = 0;
+            // The parts as [start, end) pairs, in order, those that touch made one.
+            List<List<Long>> ranges = new ArrayList<>();
             for (CacheSpan span : cache.getCachedSpans(key)) {
+                long end = span.position + span.length;
+                List<Long> last = ranges.isEmpty() ? null : ranges.get(ranges.size() - 1);
+                if (last != null && span.position <= last.get(1)) {
+                    last.set(1, Math.max(last.get(1), end));
+                } else {
+                    ranges.add(new ArrayList<>(Arrays.asList(span.position, end)));
+                }
                 bytes += span.length;
                 lastUsed = Math.max(lastUsed, span.lastTouchTimestamp);
             }
@@ -147,6 +160,8 @@ final class StreamCache {
             entry.put("bytes", bytes);
             entry.put("complete", total != C.LENGTH_UNSET && cache.isCached(key, 0, total));
             entry.put("lastUsed", lastUsed);
+            entry.put("ranges", ranges);
+            entry.put("length", total == C.LENGTH_UNSET ? null : total);
             entries.add(entry);
         }
         return entries;
