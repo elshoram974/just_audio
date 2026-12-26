@@ -51,6 +51,14 @@ final class StreamCache {
     private static final String VALIDATOR_KEY = "just_audio.validator";
     private static final int PROBE_TIMEOUT_MS = 3000;
     private static final long RESPONSE_TIME_TOLERANCE_MS = 5000;
+    /**
+     * A piece is listed only once it is written whole (or the load ends), so
+     * small pieces show what is being heard while it plays. Below what
+     * CacheDataSink recommends, which suits audio of this bitrate: each piece
+     * is one small file.
+     */
+    private static final long PIECE_BYTES = 512 * 1024;
+
     /** How often, in bytes written, the free space is looked at again. */
     private static final long SPACE_CHECK_BYTES = 1024 * 1024;
 
@@ -106,7 +114,7 @@ final class StreamCache {
         final CacheDataSource.Factory cached = new CacheDataSource.Factory()
                 .setCache(c)
                 .setUpstreamDataSourceFactory(() -> new ValidatingDataSource(network.createDataSource(), c))
-                .setCacheWriteDataSinkFactory(() -> new SpaceGuardDataSink(new CacheDataSink(c, CacheDataSink.DEFAULT_FRAGMENT_SIZE)))
+                .setCacheWriteDataSinkFactory(() -> new SpaceGuardDataSink(new CacheDataSink(c, PIECE_BYTES)))
                 // A broken cache must degrade to streaming, not to a playback failure.
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
         // The player already holds what it read: the check must not delay a
